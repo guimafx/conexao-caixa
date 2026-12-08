@@ -16,7 +16,7 @@ from tkinter import filedialog, messagebox, ttk
 from urllib.parse import parse_qs, urlparse
 
 # Versão do aplicativo: aumente a cada mudança publicada.
-APP_VERSAO = "1.3.0"
+APP_VERSAO = "1.3.1"
 APP_DATA = "08/12/2026"
 
 from pdf_caixa_local_core_v2 import baixar_pdf, claim_url, definir_servidor, servidor_permitido, upload_pdf, request_json, url_permitida
@@ -313,7 +313,12 @@ class App:
         for item in todos: self.events.put(("row", item))
 
     def processar_lote(self):
-        if not self.jobs: messagebox.showwarning("Sem pendencias", "Carregue o lote antes de processar."); return
+        if not self.items:
+            messagebox.showwarning("Lote nao carregado", "Clique em Carregar pendentes antes de processar."); return
+        if not self.jobs:
+            messagebox.showinfo("Nada a processar",
+                "Todos os boletos deste lote ja estao concluidos.\n\n"
+                "Concluido = o PDF ja foi enviado e aceito pelo sistema."); return
         destino = self.destino.get().strip()
         if not destino: messagebox.showwarning("Pasta ausente", "Selecione a pasta local de destino."); return
         try: os.makedirs(destino, exist_ok=True)
@@ -423,7 +428,11 @@ class App:
             while True:
                 kind, data = self.events.get_nowait()
                 if kind == "log": self._log(data)
-                elif kind == "loaded": self.resumo.set("Registrados: %s | Pendentes: %s" % data); self._log("Lote carregado.")
+                elif kind == "loaded":
+                    total, pend = data
+                    self.resumo.set("Registrados: %s | Concluidos: %s | Pendentes: %s" % (total, total - pend, pend))
+                    self._log("Lote carregado: %s boleto(s), %s ja concluido(s), %s pendente(s)." % (total, total - pend, pend)
+                              + ("" if pend else " Nada a processar."))
                 elif kind == "row": self._row(data)
                 elif kind == "manual_ok":
                     nosso, caminho = data
