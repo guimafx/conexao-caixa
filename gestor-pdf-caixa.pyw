@@ -12,6 +12,17 @@ from urllib.parse import parse_qs, urlparse
 from pdf_caixa_local_core_v2 import baixar_pdf, claim_url, definir_servidor, servidor_permitido, upload_pdf, request_json, url_permitida
 
 
+def explicar_erro(erro):
+    """Traduz o erro do servidor para uma frase que o usuário entende."""
+    texto = str(erro)
+    if "nao confirma o sacado e os codigos" in texto or "pdf_nao_corresponde_cobranca" in texto:
+        return ("o servidor recusou o PDF: a linha digitável não bate com a registrada "
+                "(boleto vencido costuma vir da Caixa com nova data e valor). PDF ficou salvo na pasta local.")
+    if "Claim invalido" in texto:
+        return "a reserva deste boleto expirou; clique em Processar de novo."
+    return texto
+
+
 class App:
     def __init__(self, root):
         self.root = root
@@ -263,7 +274,7 @@ class App:
         ok = erro = 0
         for item in jobs:
             if self.stop_event.is_set(): break
-            ident = int(item.get("id_cobranca", 0)); url = item.get("download_url", "")
+            ident = int(item.get("id_cobranca", 0)); url = item.get("download_url", ""); caminho = ""
             if not url_permitida(url):
                 self.events.put(("row", {
                     "id_cobranca": ident,
@@ -285,9 +296,11 @@ class App:
                 if status not in (200, 201) or response.get("status") not in ("concluido", "s3_pendente"): raise RuntimeError("upload HTTP %s: %s" % (status, response))
                 ok += 1; self.events.put(("row", {"id_cobranca": ident, "download_url": job.get("download_url", url), "status": response.get("status"), "arquivo": caminho, "mensagem": "PDF salvo e enviado"}))
             except PermissionError as e:
-                erro += 1; self.events.put(("row", {"id_cobranca": ident, "status": "pausada", "mensagem": str(e)})); break
+                erro += 1; self.events.put(("row", {"id_cobranca": ident, "status": "pausada", "mensagem": str(e)}))
+                self.events.put(("log", "Cobrança %s: %s" % (ident, e))); break
             except Exception as e:
-                erro += 1; self.events.put(("row", {"id_cobranca": ident, "status": "erro", "mensagem": str(e)}))
+                erro += 1; self.events.put(("row", {"id_cobranca": ident, "status": "erro", "arquivo": caminho, "mensagem": explicar_erro(e)}))
+                self.events.put(("log", "Cobrança %s: %s" % (ident, explicar_erro(e))))
         self.events.put(("done", (ok, erro)))
 
     def _drain(self):
