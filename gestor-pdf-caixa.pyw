@@ -1,13 +1,23 @@
-"""Aplicativo unico para extracao incremental de PDFs Caixa SIGCB."""
+"""Conexão Caixa: baixa os PDFs dos boletos Caixa SIGCB pela internet local.
+
+Aba "Em lote": usa o ticket do sistema e devolve cada PDF ao servidor.
+Aba "Manual": baixa e abre o PDF de um link de boleto, sem ticket e sem servidor.
+"""
+import glob
 import os
 import queue
 import re
 import threading
+import time
 import tkinter as tk
 import webbrowser
 import xml.etree.ElementTree as ET
 from tkinter import filedialog, messagebox, ttk
 from urllib.parse import parse_qs, urlparse
+
+# Versão do aplicativo: aumente a cada mudança publicada.
+APP_VERSAO = "1.3.0"
+APP_DATA = "08/12/2026"
 
 from pdf_caixa_local_core_v2 import baixar_pdf, claim_url, definir_servidor, servidor_permitido, upload_pdf, request_json, url_permitida
 
@@ -26,11 +36,12 @@ def explicar_erro(erro):
 class App:
     def __init__(self, root):
         self.root = root
-        self.root.title("GestorConta - Extracao de PDFs Caixa")
+        self.root.title("Conexão Caixa v%s - Extração de PDFs" % APP_VERSAO)
         self.root.geometry("1050x680")
         self.admin_url = tk.StringVar()
         self.destino = tk.StringVar()
         self.logs_dir = tk.StringVar()
+        self.url_manual = tk.StringVar()
         self.status = tk.StringVar(value="Parado")
         self.resumo = tk.StringVar(value="Nenhum lote carregado")
         self.events = queue.Queue()
@@ -44,42 +55,146 @@ class App:
         self.root.after(100, self._drain)
 
     def _build(self):
-        box = ttk.LabelFrame(self.root, text="Extracao incremental")
-        box.pack(fill="x", padx=12, pady=10)
-        ttk.Label(box, text="URL de administracao do lote").grid(row=0, column=0, sticky="w", padx=6, pady=6)
-        ttk.Entry(box, textvariable=self.admin_url).grid(row=0, column=1, columnspan=2, sticky="ew", padx=6, pady=6)
-        ttk.Label(box, text="Pasta local de destino").grid(row=1, column=0, sticky="w", padx=6, pady=6)
-        ttk.Entry(box, textvariable=self.destino).grid(row=1, column=1, sticky="ew", padx=6, pady=6)
-        ttk.Button(box, text="Selecionar...", command=self.escolher_pasta).grid(row=1, column=2, padx=6, pady=6)
-        ttk.Label(box, text="Pasta dos logs XML (opcional)").grid(row=2, column=0, sticky="w", padx=6, pady=6)
-        ttk.Entry(box, textvariable=self.logs_dir).grid(row=2, column=1, sticky="ew", padx=6, pady=6)
-        ttk.Button(box, text="Selecionar...", command=self.escolher_logs).grid(row=2, column=2, padx=6, pady=6)
-        ttk.Label(box, text="URL Caixa manual (opcional)").grid(row=3, column=0, sticky="w", padx=6, pady=6)
-        self.url_manual = tk.StringVar()
-        ttk.Entry(box, textvariable=self.url_manual).grid(row=3, column=1, sticky="ew", padx=6, pady=6)
-        ttk.Button(box, text="Aplicar à selecionada", command=self.aplicar_url).grid(row=3, column=2, padx=6, pady=6)
-        actions = ttk.Frame(box); actions.grid(row=4, column=0, columnspan=3, sticky="w", padx=6, pady=6)
-        self.carregar = ttk.Button(actions, text="Carregar pendentes", command=self.carregar_lote); self.carregar.pack(side="left", padx=(0, 6))
-        ttk.Button(actions, text="Importar URLs dos logs", command=self.importar_urls_logs).pack(side="left", padx=(0, 6))
-        self.processar = ttk.Button(actions, text="Processar", command=self.processar_lote); self.processar.pack(side="left", padx=(0, 6))
-        self.parar = ttk.Button(actions, text="Parar", command=self.parar_lote, state="disabled"); self.parar.pack(side="left")
-        ttk.Button(actions, text="Copiar URL", command=self.copiar_url).pack(side="left", padx=(18, 6))
-        ttk.Button(actions, text="Abrir URL", command=self.abrir_url).pack(side="left", padx=(0, 6))
-        ttk.Button(actions, text="Copiar log", command=self.copiar_log).pack(side="left")
+        # URL do ticket (entrada no sistema) fica acima das abas.
+        topo = ttk.LabelFrame(self.root, text="Entrada no sistema")
+        topo.pack(fill="x", padx=12, pady=(10, 4))
+        ttk.Label(topo, text="URL do ticket").grid(row=0, column=0, sticky="w", padx=6, pady=6)
+        ttk.Entry(topo, textvariable=self.admin_url).grid(row=0, column=1, sticky="ew", padx=6, pady=6)
+        topo.columnconfigure(1, weight=1)
+
+        abas = ttk.Notebook(self.root)
+        abas.pack(fill="both", expand=True, padx=12, pady=(4, 0))
+        aba_lote = ttk.Frame(abas)
+        aba_manual = ttk.Frame(abas)
+        abas.add(aba_lote, text="  Em lote  ")
+        abas.add(aba_manual, text="  Manual  ")
+        self._build_lote(aba_lote)
+        self._build_manual(aba_manual)
+
+        logbox = ttk.LabelFrame(self.root, text="Log"); logbox.pack(fill="x", padx=12, pady=(6, 0))
+        self.log = tk.Text(logbox, height=6, state="disabled", wrap="word"); self.log.pack(fill="x", padx=6, pady=6)
+        rodape = ttk.Frame(self.root); rodape.pack(fill="x", padx=12, pady=(2, 8))
+        ttk.Button(rodape, text="Copiar log", command=self.copiar_log).pack(side="left")
+        ttk.Label(rodape, text="Conexão Caixa — versão %s (%s)" % (APP_VERSAO, APP_DATA), foreground="#667085").pack(side="right")
+
+    def _build_lote(self, aba):
+        """Aba "Em lote": baixa os boletos do ticket e devolve cada PDF ao servidor."""
+        box = ttk.Frame(aba); box.pack(fill="x", padx=8, pady=(10, 4))
+        ttk.Label(box, text="Pasta de destino").grid(row=0, column=0, sticky="w", padx=6, pady=6)
+        ttk.Entry(box, textvariable=self.destino).grid(row=0, column=1, sticky="ew", padx=6, pady=6)
+        ttk.Button(box, text="Selecionar...", command=self.escolher_pasta).grid(row=0, column=2, padx=6, pady=6)
+        ttk.Label(box, text="Pasta dos logs XML (opcional)").grid(row=1, column=0, sticky="w", padx=6, pady=6)
+        ttk.Entry(box, textvariable=self.logs_dir).grid(row=1, column=1, sticky="ew", padx=6, pady=6)
+        ttk.Button(box, text="Selecionar...", command=self.escolher_logs).grid(row=1, column=2, padx=6, pady=6)
         box.columnconfigure(1, weight=1)
-        ttk.Label(self.root, textvariable=self.resumo, font=("Segoe UI", 11, "bold")).pack(anchor="w", padx=12)
-        ttk.Label(self.root, textvariable=self.status).pack(anchor="w", padx=12, pady=(2, 8))
-        frame = ttk.LabelFrame(self.root, text="Boletos")
-        frame.pack(fill="both", expand=True, padx=12, pady=(0, 8))
+        acoes = ttk.Frame(aba); acoes.pack(fill="x", padx=14, pady=(0, 6))
+        self.carregar = ttk.Button(acoes, text="Carregar pendentes", command=self.carregar_lote); self.carregar.pack(side="left", padx=(0, 6))
+        self.processar = ttk.Button(acoes, text="Processar", command=self.processar_lote); self.processar.pack(side="left", padx=(0, 6))
+        self.parar = ttk.Button(acoes, text="Parar", command=self.parar_lote, state="disabled"); self.parar.pack(side="left", padx=(0, 18))
+        ttk.Button(acoes, text="Abrir PDF", command=self.abrir_pdf).pack(side="left", padx=(0, 6))
+        ttk.Button(acoes, text="Abrir URL", command=self.abrir_url).pack(side="left", padx=(0, 6))
+        ttk.Button(acoes, text="Copiar URL", command=self.copiar_url).pack(side="left", padx=(0, 6))
+        ttk.Button(acoes, text="Importar URLs dos logs", command=self.importar_urls_logs).pack(side="left")
+        ttk.Label(aba, textvariable=self.resumo, font=("Segoe UI", 11, "bold")).pack(anchor="w", padx=14)
+        ttk.Label(aba, textvariable=self.status).pack(anchor="w", padx=14, pady=(2, 6))
+        frame = ttk.LabelFrame(aba, text="Boletos (duplo clique abre o PDF)")
+        frame.pack(fill="both", expand=True, padx=8, pady=(0, 8))
         cols = ("id", "nosso", "status", "url", "arquivo", "mensagem")
         self.tree = ttk.Treeview(frame, columns=cols, show="headings")
-        for col, title, width in (("id", "ID", 80), ("nosso", "Nosso numero", 140), ("status", "Status", 130), ("url", "URL Caixa", 520), ("arquivo", "Arquivo local", 390), ("mensagem", "Mensagem", 300)):
+        for col, title, width in (("id", "ID", 80), ("nosso", "Nosso número", 140), ("status", "Status", 130), ("url", "URL Caixa", 300), ("arquivo", "Arquivo local", 260), ("mensagem", "Mensagem", 420)):
             self.tree.heading(col, text=title); self.tree.column(col, width=width, anchor="w")
         self.tree.pack(side="left", fill="both", expand=True)
-        self.tree.bind("<<TreeviewSelect>>", self._linha_selecionada)
+        self.tree.bind("<Double-1>", lambda _evento: self.abrir_pdf())
         scroll = ttk.Scrollbar(frame, orient="vertical", command=self.tree.yview); scroll.pack(side="right", fill="y"); self.tree.configure(yscrollcommand=scroll.set)
-        logbox = ttk.LabelFrame(self.root, text="Log"); logbox.pack(fill="x", padx=12, pady=(0, 12))
-        self.log = tk.Text(logbox, height=6, state="disabled", wrap="word"); self.log.pack(fill="x", padx=6, pady=6)
+
+    def _build_manual(self, aba):
+        """Aba "Manual": link de um boleto da Caixa + pasta de destino. Baixa e abre o PDF sem servidor."""
+        self.manual_destino = tk.StringVar(value=os.path.join(os.path.expanduser("~"), "Downloads"))
+        self.manual_abrir = tk.BooleanVar(value=True)
+        box = ttk.Frame(aba); box.pack(fill="x", padx=8, pady=(10, 4))
+        ttk.Label(box, text="URL Caixa manual").grid(row=0, column=0, sticky="w", padx=6, pady=6)
+        entrada = ttk.Entry(box, textvariable=self.url_manual)
+        entrada.grid(row=0, column=1, columnspan=2, sticky="ew", padx=6, pady=6)
+        entrada.bind("<Return>", lambda _evento: self.baixar_manual())
+        ttk.Label(box, text="Pasta de destino").grid(row=1, column=0, sticky="w", padx=6, pady=6)
+        ttk.Entry(box, textvariable=self.manual_destino).grid(row=1, column=1, sticky="ew", padx=6, pady=6)
+        ttk.Button(box, text="Selecionar...", command=self.escolher_pasta_manual).grid(row=1, column=2, padx=6, pady=6)
+        box.columnconfigure(1, weight=1)
+        acoes = ttk.Frame(aba); acoes.pack(fill="x", padx=14, pady=(0, 6))
+        self.botao_manual = ttk.Button(acoes, text="Baixar PDF", command=self.baixar_manual)
+        self.botao_manual.pack(side="left", padx=(0, 6))
+        ttk.Checkbutton(acoes, text="Abrir ao terminar", variable=self.manual_abrir).pack(side="left", padx=(0, 18))
+        ttk.Button(acoes, text="Abrir PDF", command=self.abrir_pdf_manual).pack(side="left", padx=(0, 6))
+        ttk.Button(acoes, text="Abrir pasta", command=self.abrir_pasta_manual).pack(side="left")
+        ttk.Label(aba, text="Exemplo: https://boletoonline.caixa.gov.br/ecobranca/SIGCB/imprimir/0000000/00000000000000000",
+                  foreground="#667085").pack(anchor="w", padx=14)
+        lista = ttk.LabelFrame(aba, text="Baixados nesta sessão (duplo clique abre)")
+        lista.pack(fill="both", expand=True, padx=8, pady=(8, 8))
+        self.tree_manual = ttk.Treeview(lista, columns=("hora", "nosso", "arquivo"), show="headings")
+        for col, titulo, largura in (("hora", "Hora", 90), ("nosso", "Nosso número", 170), ("arquivo", "Arquivo", 640)):
+            self.tree_manual.heading(col, text=titulo); self.tree_manual.column(col, width=largura, anchor="w")
+        self.tree_manual.pack(side="left", fill="both", expand=True)
+        self.tree_manual.bind("<Double-1>", lambda _evento: self.abrir_pdf_manual())
+        barra = ttk.Scrollbar(lista, orient="vertical", command=self.tree_manual.yview)
+        barra.pack(side="right", fill="y"); self.tree_manual.configure(yscrollcommand=barra.set)
+
+    def escolher_pasta_manual(self):
+        pasta = filedialog.askdirectory(title="Pasta para salvar os PDFs")
+        if pasta: self.manual_destino.set(pasta)
+
+    def baixar_manual(self):
+        url = self.url_manual.get().strip()
+        if not url_permitida(url):
+            messagebox.showwarning("Link inválido",
+                "Cole o link oficial de impressão da Caixa:\nhttps://boletoonline.caixa.gov.br/ecobranca/SIGCB/imprimir/...")
+            return
+        pasta = self.manual_destino.get().strip()
+        try:
+            os.makedirs(pasta, exist_ok=True)
+        except OSError as erro:
+            messagebox.showerror("Pasta inválida", str(erro)); return
+        self.botao_manual.configure(state="disabled")
+        self._log("Manual: baixando %s ..." % url)
+        threading.Thread(target=self._baixar_manual, args=(url, pasta), daemon=True).start()
+
+    def _baixar_manual(self, url, pasta):
+        partes = [p for p in urlparse(url).path.split("/") if p]
+        convenio, nosso = partes[-2], partes[-1]
+        try:
+            pdf = baixar_pdf(url)
+            nome = "boleto-manual-%s-%s.pdf" % (convenio, nosso)
+            caminho = os.path.join(pasta, nome)
+            with open(caminho, "wb") as arquivo:
+                arquivo.write(pdf)
+            self.events.put(("manual_ok", (nosso, caminho)))
+        except Exception as erro:
+            self.events.put(("manual_erro", "%s" % erro))
+
+    def _pdf_manual_selecionado(self):
+        selecionados = self.tree_manual.selection()
+        if not selecionados and self.tree_manual.get_children():
+            selecionados = (self.tree_manual.get_children()[0],)
+        if not selecionados:
+            raise ValueError("Nenhum PDF baixado ainda nesta aba.")
+        return str(self.tree_manual.item(selecionados[0], "values")[2])
+
+    def abrir_pdf_manual(self):
+        try:
+            self._abrir_arquivo(self._pdf_manual_selecionado())
+        except ValueError as erro:
+            messagebox.showwarning("Abrir PDF", str(erro))
+
+    def abrir_pasta_manual(self):
+        self._abrir_arquivo(self.manual_destino.get().strip())
+
+    def _abrir_arquivo(self, caminho):
+        try:
+            if hasattr(os, "startfile"):
+                os.startfile(caminho)  # leitor de PDF / Explorer padrão do Windows
+            else:
+                webbrowser.open("file://" + os.path.abspath(caminho))
+        except OSError as erro:
+            messagebox.showerror("Abrir", "Não foi possível abrir: %s" % erro)
 
     def escolher_pasta(self):
         pasta = filedialog.askdirectory(title="Pasta de destino dos PDFs")
@@ -215,31 +330,6 @@ class App:
         valores = self.tree.item(selecionados[0], "values")
         return str(valores[0])
 
-    def _linha_selecionada(self, _event=None):
-        try:
-            ident = self._selected_id()
-        except ValueError:
-            return
-        self.url_manual.set((self.items.get(ident, {}).get("download_url") or "").strip())
-
-    def aplicar_url(self):
-        try:
-            ident = self._selected_id()
-            url = self.url_manual.get().strip()
-            if not url_permitida(url):
-                raise ValueError("Informe uma URL HTTPS direta e válida da Caixa SIGCB.")
-            item = self.items.get(ident)
-            if not item:
-                raise ValueError("Cobrança não encontrada na lista.")
-            item["download_url"] = url
-            for job in self.jobs:
-                if str(job.get("id_cobranca", "")) == ident:
-                    job["download_url"] = url
-            self._row(dict(item, mensagem="URL Caixa informada manualmente; pronta para processar."))
-            self._log("URL Caixa aplicada à cobrança %s." % ident)
-        except ValueError as error:
-            messagebox.showwarning("URL Caixa", str(error))
-
     def _selected_url(self):
         ident = self._selected_id()
         item = self.items.get(ident, {})
@@ -264,6 +354,31 @@ class App:
             webbrowser.open(self._selected_url(), new=2)
         except ValueError as error:
             messagebox.showwarning("URL Caixa", str(error))
+
+    def _pdf_local_selecionado(self):
+        """Arquivo local da linha selecionada: o registrado na linha ou o salvo na pasta de destino."""
+        selecionados = self.tree.selection()
+        if not selecionados:
+            raise ValueError("Selecione um boleto na lista.")
+        valores = self.tree.item(selecionados[0], "values")
+        caminho = str(valores[4]).strip() if len(valores) > 4 else ""
+        if caminho and os.path.isfile(caminho):
+            return caminho
+        ident = str(valores[0]).strip() if valores else ""
+        destino = self.destino.get().strip()
+        if ident and destino and os.path.isdir(destino):
+            achados = sorted(glob.glob(os.path.join(destino, "boleto-*-%s.pdf" % glob.escape(ident))),
+                             key=os.path.getmtime, reverse=True)
+            if achados:
+                return achados[0]
+        raise ValueError("O PDF deste boleto ainda não foi baixado para a pasta de destino.")
+
+    def abrir_pdf(self):
+        try:
+            caminho = self._pdf_local_selecionado()
+        except ValueError as error:
+            messagebox.showwarning("Abrir PDF", str(error)); return
+        self._abrir_arquivo(caminho)
 
     def copiar_log(self):
         texto = self.log.get("1.0", "end-1c")
@@ -310,6 +425,17 @@ class App:
                 if kind == "log": self._log(data)
                 elif kind == "loaded": self.resumo.set("Registrados: %s | Pendentes: %s" % data); self._log("Lote carregado.")
                 elif kind == "row": self._row(data)
+                elif kind == "manual_ok":
+                    nosso, caminho = data
+                    linha = self.tree_manual.insert("", 0, values=(time.strftime("%H:%M:%S"), nosso, caminho))
+                    self.tree_manual.selection_set(linha)
+                    self.botao_manual.configure(state="normal")
+                    self._log("Manual: PDF salvo em %s" % caminho)
+                    if self.manual_abrir.get(): self._abrir_arquivo(caminho)
+                elif kind == "manual_erro":
+                    self.botao_manual.configure(state="normal")
+                    self._log("Manual: falhou - %s" % data)
+                    messagebox.showerror("Baixar PDF", "Não foi possível baixar o boleto:\n%s" % data)
                 elif kind == "done": self._set_running(False); self._log("Processamento encerrado: %s sucesso(s), %s erro(s)." % data); messagebox.showinfo("Processamento", "Sucessos: %s\nErros: %s" % data)
         except queue.Empty: pass
         self.root.after(100, self._drain)

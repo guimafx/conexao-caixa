@@ -16,4 +16,9 @@ Espere terminar.
 
 Baixe este repositório (**Code → Download ZIP**), extraia e dê **dois cliques em `gestor-pdf-caixa.pyw`**.
 
-Cole a URL do ticket, clique em **Carregar pendentes** e depois em **Processar**.
+A versão aparece no título da janela e no rodapé.
+
+- **Aba Em lote**: cole a URL do ticket (no topo), clique em **Carregar pendentes** e depois em **Processar**. Selecione uma linha e clique em **Abrir PDF** para conferir.
+- **Aba Manual**: cole a URL da Caixa de um boleto, escolha a pasta de destino e clique em **Baixar PDF**.
+
+O PDF abre no leitor padrão do Windows (Edge já serve); não precisa instalar nada.
