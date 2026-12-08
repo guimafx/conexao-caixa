@@ -18,7 +18,9 @@ Baixe este repositório (**Code → Download ZIP**), extraia e dê **dois clique
 
 A versão aparece no título da janela e no rodapé.
 
-- **Aba Em lote**: cole a URL do ticket (no topo), clique em **Carregar pendentes** e depois em **Processar**. Selecione uma linha e clique em **Abrir PDF** para conferir.
+- **Aba Em lote**: cole a URL do ticket (no topo), clique em **Carregar pendentes** e depois em **Processar**. Em cada linha, clique em **Abrir PDF**, **Abrir site** ou **Copiar link** (ou use o botão direito).
 - **Aba Manual**: cole a URL da Caixa de um boleto, escolha a pasta de destino e clique em **Baixar PDF**.
+
+- **Aba Logs XML** (raramente): recupera a URL Caixa de boletos que ficaram como `aguardando_url`.
 
 O PDF abre no leitor padrão do Windows (Edge já serve); não precisa instalar nada.

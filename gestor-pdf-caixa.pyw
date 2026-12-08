@@ -16,7 +16,7 @@ from tkinter import filedialog, messagebox, ttk
 from urllib.parse import parse_qs, urlparse
 
 # Versão do aplicativo: aumente a cada mudança publicada.
-APP_VERSAO = "1.3.2"
+APP_VERSAO = "1.4.0"
 APP_DATA = "08/12/2026"
 
 from pdf_caixa_local_core_v2 import baixar_pdf, claim_url, definir_servidor, servidor_permitido, upload_pdf, request_json, url_permitida
@@ -67,9 +67,12 @@ class App:
         aba_lote = ttk.Frame(abas)
         aba_manual = ttk.Frame(abas)
         abas.add(aba_lote, text="  Em lote  ")
+        aba_logs = ttk.Frame(abas)
         abas.add(aba_manual, text="  Manual  ")
+        abas.add(aba_logs, text="  Logs XML  ")
         self._build_lote(aba_lote)
         self._build_manual(aba_manual)
+        self._build_logs(aba_logs)
 
         logbox = ttk.LabelFrame(self.root, text="Log"); logbox.pack(fill="x", padx=12, pady=(6, 0))
         self.log = tk.Text(logbox, height=6, state="disabled", wrap="word"); self.log.pack(fill="x", padx=6, pady=6)
@@ -83,29 +86,79 @@ class App:
         ttk.Label(box, text="Pasta de destino").grid(row=0, column=0, sticky="w", padx=6, pady=6)
         ttk.Entry(box, textvariable=self.destino).grid(row=0, column=1, sticky="ew", padx=6, pady=6)
         ttk.Button(box, text="Selecionar...", command=self.escolher_pasta).grid(row=0, column=2, padx=6, pady=6)
-        ttk.Label(box, text="Pasta dos logs XML (opcional)").grid(row=1, column=0, sticky="w", padx=6, pady=6)
-        ttk.Entry(box, textvariable=self.logs_dir).grid(row=1, column=1, sticky="ew", padx=6, pady=6)
-        ttk.Button(box, text="Selecionar...", command=self.escolher_logs).grid(row=1, column=2, padx=6, pady=6)
         box.columnconfigure(1, weight=1)
         acoes = ttk.Frame(aba); acoes.pack(fill="x", padx=14, pady=(0, 6))
         self.carregar = ttk.Button(acoes, text="Carregar pendentes", command=self.carregar_lote); self.carregar.pack(side="left", padx=(0, 6))
         self.processar = ttk.Button(acoes, text="Processar", command=self.processar_lote, state="disabled"); self.processar.pack(side="left", padx=(0, 6))
-        self.parar = ttk.Button(acoes, text="Parar", command=self.parar_lote, state="disabled"); self.parar.pack(side="left", padx=(0, 18))
-        ttk.Button(acoes, text="Abrir PDF", command=self.abrir_pdf).pack(side="left", padx=(0, 6))
-        ttk.Button(acoes, text="Abrir URL", command=self.abrir_url).pack(side="left", padx=(0, 6))
-        ttk.Button(acoes, text="Copiar URL", command=self.copiar_url).pack(side="left", padx=(0, 6))
-        ttk.Button(acoes, text="Importar URLs dos logs", command=self.importar_urls_logs).pack(side="left")
+        self.parar = ttk.Button(acoes, text="Parar", command=self.parar_lote, state="disabled"); self.parar.pack(side="left")
         ttk.Label(aba, textvariable=self.resumo, font=("Segoe UI", 11, "bold")).pack(anchor="w", padx=14)
         ttk.Label(aba, textvariable=self.status).pack(anchor="w", padx=14, pady=(2, 6))
-        frame = ttk.LabelFrame(aba, text="Boletos (duplo clique abre o PDF)")
+        frame = ttk.LabelFrame(aba, text="Boletos (clique nas ações da linha; botão direito abre o menu)")
         frame.pack(fill="both", expand=True, padx=8, pady=(0, 8))
-        cols = ("id", "nosso", "status", "url", "arquivo", "mensagem")
+        cols = ("id", "nosso", "status", "pdf", "site", "link", "mensagem")
         self.tree = ttk.Treeview(frame, columns=cols, show="headings")
-        for col, title, width in (("id", "ID", 80), ("nosso", "Nosso número", 140), ("status", "Status", 130), ("url", "URL Caixa", 300), ("arquivo", "Arquivo local", 260), ("mensagem", "Mensagem", 420)):
-            self.tree.heading(col, text=title); self.tree.column(col, width=width, anchor="w")
+        for col, title, width, anchor in (("id", "ID", 70, "w"), ("nosso", "Nosso número", 120, "w"), ("status", "Status", 110, "w"),
+                                          ("pdf", "PDF", 100, "center"), ("site", "Caixa", 110, "center"), ("link", "Link", 100, "center"),
+                                          ("mensagem", "Mensagem", 420, "w")):
+            self.tree.heading(col, text=title); self.tree.column(col, width=width, anchor=anchor, stretch=(col == "mensagem"))
         self.tree.pack(side="left", fill="both", expand=True)
+        self.tree.bind("<ButtonRelease-1>", self._clique_linha)
         self.tree.bind("<Double-1>", lambda _evento: self.abrir_pdf())
+        self.tree.bind("<Button-3>", self._menu_linha)
+        self.tree.bind("<Motion>", self._cursor_linha)
+        self.menu_linha = tk.Menu(self.root, tearoff=0)
+        self.menu_linha.add_command(label="Abrir PDF", command=self.abrir_pdf)
+        self.menu_linha.add_command(label="Abrir no site da Caixa", command=self.abrir_url)
+        self.menu_linha.add_command(label="Copiar link da Caixa", command=self.copiar_url)
         scroll = ttk.Scrollbar(frame, orient="vertical", command=self.tree.yview); scroll.pack(side="right", fill="y"); self.tree.configure(yscrollcommand=scroll.set)
+
+    ACOES_LINHA = {"#4": "abrir_pdf", "#5": "abrir_url", "#6": "copiar_url"}
+
+    def _clique_linha(self, evento):
+        """Clique numa célula de ação (PDF / Caixa / Link) executa a ação daquela linha."""
+        if self.tree.identify_region(evento.x, evento.y) != "cell":
+            return
+        linha = self.tree.identify_row(evento.y)
+        acao = self.ACOES_LINHA.get(self.tree.identify_column(evento.x))
+        if not linha or not acao:
+            return
+        valor = self.tree.set(linha, self.tree["columns"][int(self.tree.identify_column(evento.x)[1:]) - 1])
+        if not valor or valor == "—":
+            return
+        self.tree.selection_set(linha)
+        getattr(self, acao)()
+
+    def _menu_linha(self, evento):
+        linha = self.tree.identify_row(evento.y)
+        if not linha:
+            return
+        self.tree.selection_set(linha)
+        try:
+            self.menu_linha.tk_popup(evento.x_root, evento.y_root)
+        finally:
+            self.menu_linha.grab_release()
+
+    def _cursor_linha(self, evento):
+        linha = self.tree.identify_row(evento.y)
+        coluna = self.tree.identify_column(evento.x)
+        clicavel = False
+        if linha and coluna in self.ACOES_LINHA:
+            valor = self.tree.set(linha, self.tree["columns"][int(coluna[1:]) - 1])
+            clicavel = bool(valor) and valor != "—"
+        self.tree.configure(cursor="hand2" if clicavel else "")
+
+    def _build_logs(self, aba):
+        """Aba "Logs XML": recupera a URL Caixa de boletos do lote a partir dos XMLs salvos."""
+        ttk.Label(aba, text="Use só quando algum boleto do lote ficar como \"aguardando_url\".\n"
+                            "Carregue o lote na aba Em lote, escolha a pasta com os arquivos *-caixa-response.xml e clique em Importar.",
+                  foreground="#667085", justify="left").pack(anchor="w", padx=14, pady=(12, 4))
+        box = ttk.Frame(aba); box.pack(fill="x", padx=8, pady=(4, 4))
+        ttk.Label(box, text="Pasta dos logs XML").grid(row=0, column=0, sticky="w", padx=6, pady=6)
+        ttk.Entry(box, textvariable=self.logs_dir).grid(row=0, column=1, sticky="ew", padx=6, pady=6)
+        ttk.Button(box, text="Selecionar...", command=self.escolher_logs).grid(row=0, column=2, padx=6, pady=6)
+        box.columnconfigure(1, weight=1)
+        acoes = ttk.Frame(aba); acoes.pack(fill="x", padx=14, pady=(0, 6))
+        ttk.Button(acoes, text="Importar URLs para o lote", command=self.importar_urls_logs).pack(side="left")
 
     def _build_manual(self, aba):
         """Aba "Manual": link de um boleto da Caixa + pasta de destino. Baixa e abre o PDF sem servidor."""
@@ -198,7 +251,10 @@ class App:
 
     def escolher_pasta(self):
         pasta = filedialog.askdirectory(title="Pasta de destino dos PDFs")
-        if pasta: self.destino.set(pasta)
+        if pasta:
+            self.destino.set(pasta)
+            for ident in list(self.items):
+                self._row({"id_cobranca": ident})  # atualiza a coluna PDF
 
     def escolher_logs(self):
         pasta = filedialog.askdirectory(title="Pasta com os logs XML da Caixa")
@@ -340,9 +396,6 @@ class App:
         ident = self._selected_id()
         item = self.items.get(ident, {})
         url = (item.get("download_url") or "").strip()
-        if not url:
-            valores = self.tree.item(self.tree.selection()[0], "values")
-            url = str(valores[3]).strip() if len(valores) > 3 else ""
         if not url_permitida(url):
             raise ValueError("A cobrança selecionada ainda não possui URL oficial Caixa.")
         return url
@@ -361,23 +414,24 @@ class App:
         except ValueError as error:
             messagebox.showwarning("URL Caixa", str(error))
 
-    def _pdf_local_selecionado(self):
-        """Arquivo local da linha selecionada: o registrado na linha ou o salvo na pasta de destino."""
-        selecionados = self.tree.selection()
-        if not selecionados:
-            raise ValueError("Selecione um boleto na lista.")
-        valores = self.tree.item(selecionados[0], "values")
-        caminho = str(valores[4]).strip() if len(valores) > 4 else ""
+    def _pdf_local(self, ident):
+        """PDF local do boleto: o gravado nesta sessão ou o salvo antes na pasta de destino."""
+        caminho = str(self.items.get(ident, {}).get("arquivo") or "").strip()
         if caminho and os.path.isfile(caminho):
             return caminho
-        ident = str(valores[0]).strip() if valores else ""
         destino = self.destino.get().strip()
         if ident and destino and os.path.isdir(destino):
             achados = sorted(glob.glob(os.path.join(destino, "boleto-*-%s.pdf" % glob.escape(ident))),
                              key=os.path.getmtime, reverse=True)
             if achados:
                 return achados[0]
-        raise ValueError("O PDF deste boleto ainda não foi baixado para a pasta de destino.")
+        return ""
+
+    def _pdf_local_selecionado(self):
+        caminho = self._pdf_local(self._selected_id())
+        if not caminho:
+            raise ValueError("O PDF deste boleto ainda não foi baixado para a pasta de destino.")
+        return caminho
 
     def abrir_pdf(self):
         try:
@@ -459,7 +513,12 @@ class App:
         atual = self.items.get(ident, {})
         atual.update(item)
         self.items[ident] = atual
-        values = (ident, atual.get("nosso_numero", ""), atual.get("status", "pendente"), atual.get("download_url", ""), atual.get("arquivo", ""), atual.get("mensagem", ""))
+        tem_url = url_permitida((atual.get("download_url") or "").strip())
+        values = (ident, atual.get("nosso_numero", ""), atual.get("status", "pendente"),
+                  "Abrir PDF" if self._pdf_local(ident) else "—",
+                  "Abrir site" if tem_url else "—",
+                  "Copiar link" if tem_url else "—",
+                  atual.get("mensagem", ""))
         if ident in self.rows: self.tree.item(self.rows[ident], values=values)
         else: self.rows[ident] = self.tree.insert("", "end", values=values)
 
