@@ -16,7 +16,7 @@ from tkinter import filedialog, messagebox, ttk
 from urllib.parse import parse_qs, urlparse
 
 # Versão do aplicativo: aumente a cada mudança publicada.
-APP_VERSAO = "1.5.0"
+APP_VERSAO = "1.6.0"
 APP_DATA = "08/12/2026"
 
 from pdf_caixa_local_core_v2 import baixar_pdf, claim_url, definir_servidor, servidor_permitido, upload_pdf, request_json, url_permitida
@@ -456,11 +456,36 @@ class App:
         return caminho
 
     def abrir_pdf(self):
+        """Abre o PDF do boleto; se ainda não existe neste computador, baixa da Caixa e abre.
+        Só visualização: não reenvia nada ao sistema."""
         try:
-            caminho = self._pdf_local_selecionado()
+            ident = self._selected_id()
         except ValueError as error:
             messagebox.showwarning("Abrir PDF", str(error)); return
-        self._abrir_arquivo(caminho)
+        caminho = self._pdf_local(ident)
+        if caminho:
+            self._abrir_arquivo(caminho); return
+        item = self.items.get(ident, {})
+        url = (item.get("download_url") or "").strip()
+        if not url_permitida(url):
+            messagebox.showwarning("Abrir PDF", "Este boleto ainda não tem o link da Caixa."); return
+        pasta = self.destino.get().strip() or os.path.join(os.path.expanduser("~"), "Downloads", "Conexao Caixa")
+        try:
+            os.makedirs(pasta, exist_ok=True)
+        except OSError as erro:
+            messagebox.showerror("Pasta inválida", str(erro)); return
+        nome = "boleto-%s-%s.pdf" % (item.get("nosso_numero") or ident, ident)
+        self._row({"id_cobranca": ident, "mensagem": "Baixando cópia da Caixa para visualizar..."})
+        threading.Thread(target=self._baixar_para_ver, args=(ident, url, os.path.join(pasta, nome)), daemon=True).start()
+
+    def _baixar_para_ver(self, ident, url, caminho):
+        try:
+            pdf = baixar_pdf(url)
+            with open(caminho, "wb") as arquivo:
+                arquivo.write(pdf)
+            self.events.put(("ver_ok", (ident, caminho)))
+        except Exception as erro:
+            self.events.put(("ver_erro", (ident, explicar_erro(erro))))
 
     def copiar_log(self):
         texto = self.log.get("1.0", "end-1c")
@@ -513,6 +538,15 @@ class App:
                     self._log("Lote carregado: %s boleto(s), %s já no sistema, %s para baixar." % (total, total - pend, pend)
                               + ("" if pend else " Nada precisa ser feito."))
                 elif kind == "row": self._row(data)
+                elif kind == "ver_ok":
+                    ident, caminho = data
+                    self._row({"id_cobranca": ident, "arquivo": caminho, "mensagem": ""})
+                    self._log("Cópia do boleto %s salva em %s" % (ident, caminho))
+                    self._abrir_arquivo(caminho)
+                elif kind == "ver_erro":
+                    ident, motivo = data
+                    self._row({"id_cobranca": ident, "mensagem": "Não foi possível baixar a cópia: %s" % motivo})
+                    self._log("Boleto %s: não foi possível baixar a cópia: %s" % (ident, motivo))
                 elif kind == "manual_ok":
                     nosso, caminho = data
                     linha = self.tree_manual.insert("", 0, values=(time.strftime("%H:%M:%S"), nosso, caminho))
@@ -538,11 +572,14 @@ class App:
         self.items[ident] = atual
         tem_url = url_permitida((atual.get("download_url") or "").strip())
         texto, cor, orientacao = status_cliente(atual.get("status"))
+        pdf_local = self._pdf_local(ident)
+        if cor == "ok" and not pdf_local and tem_url:
+            orientacao += " Para ver uma cópia, clique em Baixar e abrir."
         mensagem = atual.get("mensagem", "")
-        if cor == "ok" or not mensagem:
-            mensagem = orientacao or mensagem
+        if not mensagem or (cor == "ok" and mensagem in ("Ja confirmado no servidor", "PDF salvo e enviado")):
+            mensagem = orientacao
         values = (ident, atual.get("nosso_numero", ""), texto,
-                  "Abrir PDF" if self._pdf_local(ident) else "—",
+                  "Abrir PDF" if pdf_local else ("Baixar e abrir" if tem_url else "—"),
                   "Abrir site" if tem_url else "—",
                   "Copiar link" if tem_url else "—",
                   mensagem)
