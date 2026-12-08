@@ -315,4 +315,20 @@ class App:
 
 
 if __name__ == "__main__":
-    root = tk.Tk(); App(root); root.mainloop()
+    try:
+        root = tk.Tk(); App(root); root.mainloop()
+    except Exception:
+        # Com pythonw nao ha console: grava o erro ao lado do app e avisa na tela.
+        import traceback
+        detalhe = traceback.format_exc()
+        caminho = os.path.join(os.path.dirname(os.path.abspath(__file__)), "conexao-caixa-erro.log")
+        try:
+            with open(caminho, "w", encoding="utf-8") as arquivo:
+                arquivo.write(detalhe)
+        except OSError:
+            pass
+        try:
+            messagebox.showerror("Conexao Caixa", "O aplicativo nao conseguiu abrir.\n\nDetalhes em:\n%s" % caminho)
+        except Exception:
+            pass
+        raise

@@ -4,23 +4,21 @@ Aplicativo interno do GestorConta. Ele baixa, **pela internet do seu computador*
 
 O servidor já registra e consulta os boletos na Caixa, mas não consegue baixar o PDF. Este app faz só essa parte.
 
-## O que você precisa
-
-- Windows com **Python 3** (python.org → Downloads). Na instalação, marque **"Add python.exe to PATH"**.
-- Acesso ao sistema, para gerar a URL do ticket do lote.
-
-Nenhuma biblioteca extra: o app usa só o que já vem com o Python.
-
 ## Instalar (uma vez)
 
-1. Baixe este repositório: botão verde **Code → Download ZIP** e extraia numa pasta fixa (ex.: `C:\ConexaoCaixa`).
-2. Clique com o botão direito em `instalar.ps1` → **Executar com o PowerShell**.
-3. Aparece o atalho **Conexão Caixa - PDFs** na Área de Trabalho.
+1. Baixe este repositório: botão verde **Code → Download ZIP**.
+2. Extraia numa **pasta fixa** (ex.: `C:\ConexaoCaixa`). Não use a pasta Downloads: se ela for limpa, o atalho para de funcionar.
+3. Dê **dois cliques em `INSTALAR.cmd`**.
 
-> Se o Windows bloquear o script, abra o PowerShell na pasta e rode:
-> `powershell -ExecutionPolicy Bypass -File .\instalar.ps1`
->
-> Sem instalador: dê dois cliques em `gestor-pdf-caixa.pyw`.
+O instalador faz tudo sozinho:
+
+- verifica se o computador tem **Python 3**; se não tiver, instala a versão oficial (python.org), só para o seu usuário, sem pedir senha de administrador;
+- cria o atalho **Conexao Caixa - PDFs** na Área de Trabalho;
+- abre o aplicativo.
+
+Nas próximas vezes, é só usar o atalho.
+
+> Se o Windows mostrar "O Windows protegeu o computador", clique em **Mais informações → Executar assim mesmo**.
 
 ## Usar
 
@@ -33,6 +31,8 @@ O app baixa um boleto por vez e mostra o andamento na lista. Pode clicar em **Pa
 
 ## Bom saber
 
+- **Se o app não abrir**, veja o arquivo `conexao-caixa-erro.log` na pasta do app e envie ao suporte.
+
 - **O ticket vale 1 hora.** Se der erro de autorização, gere uma URL nova no sistema.
 - **O app não guarda endereço nenhum.** O servidor vem só da URL do ticket. Ao carregar, o app mostra esse endereço e pede para você confirmar que é o sistema da sua empresa.
 - Só aceita conexão HTTPS. Os PDFs são baixados apenas de `boletoonline.caixa.gov.br`, o site público da Caixa.
@@ -44,4 +44,5 @@ O app baixa um boleto por vez e mostra o andamento na lista. Pode clicar em **Pa
 |---|---|
 | `gestor-pdf-caixa.pyw` | O aplicativo (janela) |
 | `pdf_caixa_local_core_v2.py` | Comunicação com o sistema e a Caixa (precisa ficar na mesma pasta) |
-| `instalar.ps1` | Cria o atalho na Área de Trabalho |
+| `INSTALAR.cmd` | Dois cliques: instala o que faltar, cria o atalho e abre o app |
+| `instalar.ps1` | Script usado pelo `INSTALAR.cmd` |
