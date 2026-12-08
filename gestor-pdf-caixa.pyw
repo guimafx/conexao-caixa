@@ -16,7 +16,7 @@ from tkinter import filedialog, messagebox, ttk
 from urllib.parse import parse_qs, urlparse
 
 # Versão do aplicativo: aumente a cada mudança publicada.
-APP_VERSAO = "1.4.0"
+APP_VERSAO = "1.5.0"
 APP_DATA = "08/12/2026"
 
 from pdf_caixa_local_core_v2 import baixar_pdf, claim_url, definir_servidor, servidor_permitido, upload_pdf, request_json, url_permitida
@@ -31,6 +31,25 @@ def explicar_erro(erro):
     if "Claim invalido" in texto:
         return "a reserva deste boleto expirou; clique em Processar de novo."
     return texto
+
+
+# Status técnico do servidor -> (texto para o cliente, cor da linha, orientação).
+STATUS_CLIENTE = {
+    "concluido": ("✔ Já está no sistema", "ok", "PDF entregue ao GestorConta. Nada precisa ser feito."),
+    "s3_pendente": ("✔ Entregue (finalizando)", "ok", "PDF recebido pelo GestorConta. Nada precisa ser feito."),
+    "pendente": ("Aguardando download", "espera", "Clique em Processar para baixar e enviar."),
+    "job": ("Baixando...", "espera", "Em andamento."),
+    "em_download_local": ("Baixando...", "espera", "Em andamento em algum computador."),
+    "aguardando_url": ("⚠ Sem link da Caixa", "atencao", "Falta o link da Caixa; veja a aba Logs XML."),
+    "pausada": ("⚠ Pausado pela Caixa", "atencao", "A Caixa limitou os acessos; tente mais tarde."),
+    "falha_recebimento": ("✖ Não aceito - tentar de novo", "erro", "O sistema recusou o PDF; clique em Processar novamente."),
+    "erro": ("✖ Erro - tentar de novo", "erro", "Veja a mensagem e clique em Processar novamente."),
+}
+
+
+def status_cliente(codigo):
+    codigo = (codigo or "pendente").strip()
+    return STATUS_CLIENTE.get(codigo, (codigo, "espera", ""))
 
 
 class App:
@@ -97,10 +116,13 @@ class App:
         frame.pack(fill="both", expand=True, padx=8, pady=(0, 8))
         cols = ("id", "nosso", "status", "pdf", "site", "link", "mensagem")
         self.tree = ttk.Treeview(frame, columns=cols, show="headings")
-        for col, title, width, anchor in (("id", "ID", 70, "w"), ("nosso", "Nosso número", 120, "w"), ("status", "Status", 110, "w"),
+        for col, title, width, anchor in (("id", "ID", 70, "w"), ("nosso", "Nosso número", 120, "w"), ("status", "Situação", 210, "w"),
                                           ("pdf", "PDF", 100, "center"), ("site", "Caixa", 110, "center"), ("link", "Link", 100, "center"),
                                           ("mensagem", "Mensagem", 420, "w")):
             self.tree.heading(col, text=title); self.tree.column(col, width=width, anchor=anchor, stretch=(col == "mensagem"))
+        self.tree.tag_configure("ok", foreground="#067647")
+        self.tree.tag_configure("atencao", foreground="#B54708")
+        self.tree.tag_configure("erro", foreground="#B42318")
         self.tree.pack(side="left", fill="both", expand=True)
         self.tree.bind("<ButtonRelease-1>", self._clique_linha)
         self.tree.bind("<Double-1>", lambda _evento: self.abrir_pdf())
@@ -374,8 +396,8 @@ class App:
             messagebox.showwarning("Lote nao carregado", "Clique em Carregar pendentes antes de processar."); return
         if not self.jobs:
             messagebox.showinfo("Nada a processar",
-                "Todos os boletos deste lote ja estao concluidos.\n\n"
-                "Concluido = o PDF ja foi enviado e aceito pelo sistema."); return
+                "Todos os PDFs deste lote já estão no sistema.\n\n"
+                "Nada precisa ser feito."); return
         destino = self.destino.get().strip()
         if not destino: messagebox.showwarning("Pasta ausente", "Selecione a pasta local de destino."); return
         try: os.makedirs(destino, exist_ok=True)
@@ -486,9 +508,10 @@ class App:
                 elif kind == "loaded":
                     total, pend = data
                     self.processar.configure(state="normal" if pend else "disabled")
-                    self.resumo.set("Registrados: %s | Concluidos: %s | Pendentes: %s" % (total, total - pend, pend))
-                    self._log("Lote carregado: %s boleto(s), %s ja concluido(s), %s pendente(s)." % (total, total - pend, pend)
-                              + ("" if pend else " Nada a processar."))
+                    self.resumo.set("Boletos: %s  |  Já no sistema: %s  |  Falta baixar: %s" % (total, total - pend, pend)
+                                    + ("" if pend else "  —  Tudo certo, nada precisa ser feito."))
+                    self._log("Lote carregado: %s boleto(s), %s já no sistema, %s para baixar." % (total, total - pend, pend)
+                              + ("" if pend else " Nada precisa ser feito."))
                 elif kind == "row": self._row(data)
                 elif kind == "manual_ok":
                     nosso, caminho = data
@@ -514,13 +537,17 @@ class App:
         atual.update(item)
         self.items[ident] = atual
         tem_url = url_permitida((atual.get("download_url") or "").strip())
-        values = (ident, atual.get("nosso_numero", ""), atual.get("status", "pendente"),
+        texto, cor, orientacao = status_cliente(atual.get("status"))
+        mensagem = atual.get("mensagem", "")
+        if cor == "ok" or not mensagem:
+            mensagem = orientacao or mensagem
+        values = (ident, atual.get("nosso_numero", ""), texto,
                   "Abrir PDF" if self._pdf_local(ident) else "—",
                   "Abrir site" if tem_url else "—",
                   "Copiar link" if tem_url else "—",
-                  atual.get("mensagem", ""))
-        if ident in self.rows: self.tree.item(self.rows[ident], values=values)
-        else: self.rows[ident] = self.tree.insert("", "end", values=values)
+                  mensagem)
+        if ident in self.rows: self.tree.item(self.rows[ident], values=values, tags=(cor,))
+        else: self.rows[ident] = self.tree.insert("", "end", values=values, tags=(cor,))
 
     def _log(self, text):
         self.log.configure(state="normal"); self.log.insert("end", text + "\n"); self.log.see("end"); self.log.configure(state="disabled")
