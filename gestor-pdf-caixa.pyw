@@ -16,7 +16,7 @@ from tkinter import filedialog, messagebox, ttk
 from urllib.parse import parse_qs, urlparse
 
 # Versão do aplicativo: aumente a cada mudança publicada.
-APP_VERSAO = "1.3.1"
+APP_VERSAO = "1.3.2"
 APP_DATA = "08/12/2026"
 
 from pdf_caixa_local_core_v2 import baixar_pdf, claim_url, definir_servidor, servidor_permitido, upload_pdf, request_json, url_permitida
@@ -89,7 +89,7 @@ class App:
         box.columnconfigure(1, weight=1)
         acoes = ttk.Frame(aba); acoes.pack(fill="x", padx=14, pady=(0, 6))
         self.carregar = ttk.Button(acoes, text="Carregar pendentes", command=self.carregar_lote); self.carregar.pack(side="left", padx=(0, 6))
-        self.processar = ttk.Button(acoes, text="Processar", command=self.processar_lote); self.processar.pack(side="left", padx=(0, 6))
+        self.processar = ttk.Button(acoes, text="Processar", command=self.processar_lote, state="disabled"); self.processar.pack(side="left", padx=(0, 6))
         self.parar = ttk.Button(acoes, text="Parar", command=self.parar_lote, state="disabled"); self.parar.pack(side="left", padx=(0, 18))
         ttk.Button(acoes, text="Abrir PDF", command=self.abrir_pdf).pack(side="left", padx=(0, 6))
         ttk.Button(acoes, text="Abrir URL", command=self.abrir_url).pack(side="left", padx=(0, 6))
@@ -286,7 +286,7 @@ class App:
 
     def _set_running(self, running):
         self.carregar.configure(state="disabled" if running else "normal")
-        self.processar.configure(state="disabled" if running else "normal")
+        self.processar.configure(state="disabled" if running or not self.jobs else "normal")
         self.parar.configure(state="normal" if running else "disabled")
         self.status.set("Processando" if running else "Parado")
 
@@ -300,6 +300,7 @@ class App:
         ):
             self.server, self.token = None, None
             return
+        self.jobs = []; self.processar.configure(state="disabled")
         threading.Thread(target=self._load, daemon=True).start()
 
     def _load(self):
@@ -430,6 +431,7 @@ class App:
                 if kind == "log": self._log(data)
                 elif kind == "loaded":
                     total, pend = data
+                    self.processar.configure(state="normal" if pend else "disabled")
                     self.resumo.set("Registrados: %s | Concluidos: %s | Pendentes: %s" % (total, total - pend, pend))
                     self._log("Lote carregado: %s boleto(s), %s ja concluido(s), %s pendente(s)." % (total, total - pend, pend)
                               + ("" if pend else " Nada a processar."))
@@ -445,7 +447,10 @@ class App:
                     self.botao_manual.configure(state="normal")
                     self._log("Manual: falhou - %s" % data)
                     messagebox.showerror("Baixar PDF", "Não foi possível baixar o boleto:\n%s" % data)
-                elif kind == "done": self._set_running(False); self._log("Processamento encerrado: %s sucesso(s), %s erro(s)." % data); messagebox.showinfo("Processamento", "Sucessos: %s\nErros: %s" % data)
+                elif kind == "done":
+                    self.jobs = [self.items.get(str(j.get("id_cobranca", "")), j) for j in self.jobs]
+                    self.jobs = [j for j in self.jobs if j.get("status") not in ("concluido", "s3_pendente")]
+                    self._set_running(False); self._log("Processamento encerrado: %s sucesso(s), %s erro(s)." % data); messagebox.showinfo("Processamento", "Sucessos: %s\nErros: %s" % data)
         except queue.Empty: pass
         self.root.after(100, self._drain)
 
