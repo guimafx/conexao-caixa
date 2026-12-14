@@ -18,7 +18,8 @@ Baixe este repositório (**Code → Download ZIP**), extraia e dê **dois clique
 
 A versão aparece no título da janela e no rodapé.
 
-- **Aba Em lote**: cole a URL do ticket (no topo), clique em **Carregar pendentes** e depois em **Processar**. Em cada linha, clique em **Abrir PDF**, **Abrir site** ou **Copiar link** (ou use o botão direito).
+- **Aba Automático** (já abre ligada): cole a URL do ticket no topo e deixe a janela aberta. A cada minuto o aplicativo busca os boletos novos, baixa da Caixa e envia ao sistema. Na primeira vez ele pede para confirmar o endereço do servidor.
+- **Aba Em lote** (para processar à mão, com a sincronização automática desligada): cole a URL do ticket (no topo), clique em **Carregar pendentes** e depois em **Processar**. Em cada linha, clique em **Abrir PDF**, **Abrir site** ou **Copiar link** (ou use o botão direito).
 - **Aba Manual**: cole a URL da Caixa de um boleto, escolha a pasta de destino e clique em **Baixar PDF**.
 
 - **Aba Logs XML** (raramente): recupera a URL Caixa de boletos que ficaram como `aguardando_url`.

@@ -1,9 +1,12 @@
 """Conexão Caixa: baixa os PDFs dos boletos Caixa SIGCB pela internet local.
 
+Aba "Automático" (ligada ao abrir): com a URL do ticket colada, busca os boletos
+novos a cada minuto, baixa da Caixa e devolve ao servidor, sem cliques.
 Aba "Em lote": usa o ticket do sistema e devolve cada PDF ao servidor.
 Aba "Manual": baixa e abre o PDF de um link de boleto, sem ticket e sem servidor.
 """
 import glob
+import json
 import os
 import queue
 import re
@@ -16,8 +19,8 @@ from tkinter import filedialog, messagebox, ttk
 from urllib.parse import parse_qs, urlparse
 
 # Versão do aplicativo: aumente a cada mudança publicada.
-APP_VERSAO = "1.6.0"
-APP_DATA = "08/12/2026"
+APP_VERSAO = "1.7.0"
+APP_DATA = "14/12/2026"
 
 from pdf_caixa_local_core_v2 import baixar_pdf, claim_url, definir_servidor, servidor_permitido, upload_pdf, request_json, url_permitida
 
@@ -52,13 +55,41 @@ def status_cliente(codigo):
     return STATUS_CLIENTE.get(codigo, (codigo, "espera", ""))
 
 
+FEITOS = ("concluido", "s3_pendente")
+COM_ERRO = ("erro", "pausada", "falha_recebimento")
+AUTO_INTERVALO = 60          # segundos entre as verificações no servidor
+AUTO_TENTATIVAS = 3          # falhas seguidas antes de dar um descanso ao boleto
+AUTO_DESCANSO = 15 * 60      # descanso (s) do boleto com falha ou da fila limitada pela Caixa
+# Guarda só a pasta e os servidores já confirmados; o ticket nunca vai para o disco.
+CONFIG = os.path.join(os.path.expanduser("~"), ".conexao-caixa.json")
+
+
+def ler_config():
+    try:
+        with open(CONFIG, encoding="utf-8") as arquivo:
+            dados = json.load(arquivo)
+        return dados if isinstance(dados, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def salvar_config(**novos):
+    dados = ler_config(); dados.update(novos)
+    try:
+        with open(CONFIG, "w", encoding="utf-8") as arquivo:
+            json.dump(dados, arquivo, ensure_ascii=False)
+    except OSError:
+        pass
+
+
 class App:
     def __init__(self, root):
         self.root = root
         self.root.title("Conexão Caixa v%s - Extração de PDFs" % APP_VERSAO)
         self.root.geometry("1050x680")
         self.admin_url = tk.StringVar()
-        self.destino = tk.StringVar()
+        self.destino = tk.StringVar(value=str(ler_config().get("destino") or
+                                    os.path.join(os.path.expanduser("~"), "Downloads", "Conexao Caixa")))
         self.logs_dir = tk.StringVar()
         self.url_manual = tk.StringVar()
         self.status = tk.StringVar(value="Parado")
@@ -70,8 +101,18 @@ class App:
         self.rows = {}
         self.server = None
         self.token = None
+        self.em_lote = False         # processamento manual da aba Em lote em andamento
+        self.auto_ligado = tk.BooleanVar(value=True)
+        self.auto_status = tk.StringVar()
+        self.auto_detalhe = tk.StringVar()
+        self.auto_cont = {k: tk.StringVar(value="0") for k in ("total", "feitos", "faltam", "sem_link", "erros")}
+        self.auto_stop = None        # Event da execução atual; None = parado
+        self.auto_chave = None       # (servidor, ticket) da execução atual
+        self.auto_recusada = None    # ticket expirado ou servidor não confirmado: espera outra URL
         self._build()
+        self._botoes_lote()
         self.root.after(100, self._drain)
+        self.root.after(500, self._auto_vigia)
 
     def _build(self):
         # URL do ticket (entrada no sistema) fica acima das abas.
@@ -83,6 +124,8 @@ class App:
 
         abas = ttk.Notebook(self.root)
         abas.pack(fill="both", expand=True, padx=12, pady=(4, 0))
+        aba_auto = ttk.Frame(abas)
+        abas.add(aba_auto, text="  Automático  ")
         aba_lote = ttk.Frame(abas)
         aba_manual = ttk.Frame(abas)
         abas.add(aba_lote, text="  Em lote  ")
@@ -92,12 +135,233 @@ class App:
         self._build_lote(aba_lote)
         self._build_manual(aba_manual)
         self._build_logs(aba_logs)
+        self._build_auto(aba_auto)
 
         logbox = ttk.LabelFrame(self.root, text="Log"); logbox.pack(fill="x", padx=12, pady=(6, 0))
         self.log = tk.Text(logbox, height=6, state="disabled", wrap="word"); self.log.pack(fill="x", padx=6, pady=6)
         rodape = ttk.Frame(self.root); rodape.pack(fill="x", padx=12, pady=(2, 8))
         ttk.Button(rodape, text="Copiar log", command=self.copiar_log).pack(side="left")
         ttk.Label(rodape, text="Conexão Caixa — versão %s (%s)" % (APP_VERSAO, APP_DATA), foreground="#667085").pack(side="right")
+
+    def _build_auto(self, aba):
+        """Aba "Automático": basta colar a URL do ticket; o resto acontece sozinho."""
+        ttk.Checkbutton(aba, text="Sincronização automática ligada", variable=self.auto_ligado,
+                        command=self._auto_alternar).pack(anchor="w", padx=14, pady=(12, 2))
+        ttk.Label(aba, text="Cole a URL do ticket acima e deixe esta janela aberta. Os boletos novos são baixados da Caixa "
+                            "e enviados ao sistema conforme as emissões acontecem.",
+                  foreground="#667085", wraplength=980, justify="left").pack(anchor="w", padx=14)
+        box = ttk.Frame(aba); box.pack(fill="x", padx=8, pady=(4, 4))
+        ttk.Label(box, text="Pasta de destino").grid(row=0, column=0, sticky="w", padx=6, pady=6)
+        ttk.Entry(box, textvariable=self.destino).grid(row=0, column=1, sticky="ew", padx=6, pady=6)
+        ttk.Button(box, text="Selecionar...", command=self.escolher_pasta).grid(row=0, column=2, padx=6, pady=6)
+        box.columnconfigure(1, weight=1)
+        cards = ttk.Frame(aba); cards.pack(fill="x", padx=14, pady=(2, 6))
+        for col, (chave, titulo) in enumerate((("total", "Boletos no lote"), ("feitos", "Já no sistema"), ("faltam", "Falta baixar"),
+                                               ("sem_link", "Sem link da Caixa"), ("erros", "Com erro"))):
+            card = ttk.LabelFrame(cards, text=titulo); card.grid(row=0, column=col, sticky="ew", padx=(0, 8))
+            ttk.Label(card, textvariable=self.auto_cont[chave], font=("Segoe UI", 22, "bold")).pack(padx=14, pady=(2, 6))
+            cards.columnconfigure(col, weight=1)
+        self.auto_barra = ttk.Progressbar(aba, mode="determinate", maximum=1, value=0)
+        self.auto_barra.pack(fill="x", padx=14, pady=(0, 6))
+        ttk.Label(aba, textvariable=self.auto_status, font=("Segoe UI", 11, "bold"), wraplength=980, justify="left").pack(anchor="w", padx=14)
+        ttk.Label(aba, textvariable=self.auto_detalhe, foreground="#667085").pack(anchor="w", padx=14, pady=(2, 6))
+        frame = ttk.LabelFrame(aba, text="Últimos boletos (mais recente no topo)")
+        frame.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+        self.tree_auto = ttk.Treeview(frame, columns=("hora", "id", "nosso", "resultado"), show="headings", height=6)
+        for col, title, width in (("hora", "Hora", 80), ("id", "ID", 80), ("nosso", "Nosso número", 140), ("resultado", "Resultado", 620)):
+            self.tree_auto.heading(col, text=title); self.tree_auto.column(col, width=width, anchor="w", stretch=(col == "resultado"))
+        self.tree_auto.tag_configure("erro", foreground="#B42318")
+        scroll = ttk.Scrollbar(frame, orient="vertical", command=self.tree_auto.yview); scroll.pack(side="right", fill="y")
+        self.tree_auto.configure(yscrollcommand=scroll.set)
+        self.tree_auto.pack(side="left", fill="both", expand=True)
+
+    def _auto_alternar(self):
+        if self.auto_ligado.get():
+            self.auto_recusada = None
+        elif self.auto_stop:
+            self.auto_stop.set(); self.auto_status.set("Parando: concluindo o boleto atual...")
+        self._botoes_lote()
+
+    def _auto_vigia(self):
+        """A cada segundo: inicia sozinho quando há ticket válido e troca de lote se a URL mudar."""
+        try:
+            self._auto_verificar()
+        finally:
+            self.root.after(1000, self._auto_vigia)
+
+    def _auto_verificar(self):
+        if not self.auto_ligado.get():
+            if not self.auto_stop: self.auto_status.set("Desligada. Marque a caixa acima para ligar.")
+            return
+        if self.em_lote:
+            self.auto_status.set("Aguardando o processamento da aba Em lote terminar."); return
+        try:
+            chave = self._parse_admin()
+        except ValueError as erro:
+            if not self.auto_stop:
+                self.auto_status.set("URL do ticket: %s" % erro if self.admin_url.get().strip()
+                                     else "Cole a URL do ticket acima para começar.")
+            return
+        if self.auto_stop:
+            if chave != self.auto_chave: self.auto_stop.set()  # outro ticket: recomeça com ele
+            return
+        if chave == self.auto_recusada:
+            return
+        destino = self.destino.get().strip()
+        try:
+            if not destino: raise OSError("selecione a pasta de destino")
+            os.makedirs(destino, exist_ok=True)
+        except OSError as erro:
+            self.auto_status.set("Pasta de destino inválida: %s" % erro); return
+        if not self._confirmar_servidor(chave[0]):
+            self.auto_recusada = chave
+            self.auto_status.set("Servidor não confirmado. Cole outra URL, ou desmarque e marque a caixa para tentar de novo.")
+            return
+        salvar_config(destino=destino)
+        self.server, self.token = chave
+        self.auto_chave = chave
+        self.auto_stop = threading.Event()
+        self._limpar_lote()
+        self._botoes_lote()
+        self.auto_status.set("Conectando ao servidor...")
+        threading.Thread(target=self._auto_loop, args=(self.auto_stop, chave, destino), daemon=True).start()
+
+    def _confirmar_servidor(self, server):
+        """Pergunta uma única vez por servidor; a resposta afirmativa fica guardada."""
+        host = urlparse(server).hostname
+        confirmados = ler_config().get("servidores")
+        confirmados = confirmados if isinstance(confirmados, list) else []
+        if host in confirmados:
+            return True
+        if not messagebox.askyesno(
+            "Confirmar servidor",
+            "Os PDFs serao enviados para:\n\n%s\n\nEste e o endereco do sistema da sua empresa?" % host,
+        ):
+            return False
+        salvar_config(servidores=confirmados + [host])
+        return True
+
+    def _auto_loop(self, parar, chave, destino):
+        """Roda em segundo plano; só conversa com a tela pela fila de eventos."""
+        server, token = chave
+        falhas = {}    # id -> (falhas seguidas, só tentar de novo depois de)
+        fim = ""
+        while not parar.is_set():
+            espera = AUTO_INTERVALO
+            validade = ""
+            self.events.put(("auto_status", "Verificando boletos novos..."))
+            try:
+                status, payload = request_json(server + "/pdflocal/listar", token)
+            except Exception as erro:
+                status, payload = 0, {"erro": str(erro)}
+            if status == 401:
+                fim = "Ticket expirado. Gere outro no sistema e cole a URL: a sincronização volta sozinha."
+                break
+            if status != 200 or payload.get("status") != "ok":
+                mensagem = "Servidor não respondeu (%s). Tentando de novo em instantes." % (
+                    "HTTP %s" % status if status else "sem conexão")
+                self.events.put(("log", "Automático: " + mensagem))
+            else:
+                todos = payload.get("cobrancas", [])
+                validade = str(payload.get("ticket_expira_em") or "")[11:16]
+                self.events.put(("auto_lote", todos))
+                fila = [x for x in todos if x.get("status") not in FEITOS
+                        and url_permitida(x.get("download_url") or "")
+                        and falhas.get(x.get("id_cobranca"), (0, 0))[1] <= time.time()]
+                baixados = com_erro = 0
+                mensagem = ""
+                for posicao, item in enumerate(fila, 1):
+                    if parar.is_set(): break
+                    bruto = item.get("id_cobranca")
+                    self.events.put(("auto_status", "Baixando %d de %d (boleto %s)" % (posicao, len(fila), bruto)))
+                    try:
+                        linha = self._baixar_e_enviar(server, token, destino, item)
+                        falhas.pop(bruto, None); baixados += 1
+                        self.events.put(("auto_item", (linha, item.get("nosso_numero", ""), False)))
+                    except PermissionError as erro:
+                        espera = AUTO_DESCANSO
+                        mensagem = "Acesso limitado (%s). Nova tentativa em %d minutos." % (erro, AUTO_DESCANSO // 60)
+                        self.events.put(("auto_item", ({"id_cobranca": bruto, "status": "pausada", "mensagem": str(erro)},
+                                                       item.get("nosso_numero", ""), True)))
+                        break
+                    except Exception as erro:
+                        com_erro += 1
+                        vezes = falhas.get(bruto, (0, 0))[0] + 1
+                        falhas[bruto] = (0, time.time() + AUTO_DESCANSO) if vezes >= AUTO_TENTATIVAS else (vezes, 0)
+                        self.events.put(("auto_item", ({"id_cobranca": bruto, "status": "erro", "mensagem": explicar_erro(erro)},
+                                                       item.get("nosso_numero", ""), True)))
+                if not mensagem:
+                    mensagem = ("Aguardando novas emissões." if not fila else
+                                "%d baixado(s) agora%s. Aguardando novas emissões." % (
+                                    baixados, ", %d com erro" % com_erro if com_erro else ""))
+            self.events.put(("auto_status", mensagem))
+            verificado = time.strftime("%H:%M:%S")
+            limite = time.monotonic() + espera
+            while not parar.is_set() and time.monotonic() < limite:
+                partes = ["Última verificação: %s" % verificado, "Próxima em %ds" % max(1, round(limite - time.monotonic()))]
+                if validade: partes.append("Ticket válido até %s" % validade)
+                self.events.put(("auto_detalhe", "  |  ".join(partes)))
+                parar.wait(1)
+        self.events.put(("auto_fim", (chave, fim)))
+
+    def _baixar_e_enviar(self, server, token, destino, item):
+        """Reserva o boleto, baixa da Caixa, salva na pasta e devolve ao servidor."""
+        ident = int(item.get("id_cobranca", 0)); url = item.get("download_url", "")
+        status, job = claim_url(server, ident, url, token)
+        if status != 200 or job.get("status") not in ("job", "concluido"): raise RuntimeError("claim HTTP %s: %s" % (status, job))
+        if job.get("status") == "concluido":
+            return {"id_cobranca": ident, "download_url": url, "status": "concluido", "mensagem": "Ja confirmado no servidor"}
+        pdf = baixar_pdf(job["download_url"])
+        caminho = os.path.join(destino, "boleto-%s-%s.pdf" % (job.get("nosso_numero") or ident, ident))
+        with open(caminho, "wb") as f: f.write(pdf)
+        status, response = upload_pdf(server, token, job["claim"], ident, pdf)
+        if status not in (200, 201) or response.get("status") not in FEITOS: raise RuntimeError("upload HTTP %s: %s" % (status, response))
+        return {"id_cobranca": ident, "download_url": job.get("download_url", url), "status": response.get("status"),
+                "arquivo": caminho, "mensagem": "PDF salvo e enviado"}
+
+    def _limpar_lote(self):
+        self.tree.delete(*self.tree.get_children())
+        self.items = {}; self.rows = {}; self.jobs = []
+        self._contar()
+
+    def _receber_lote(self, todos):
+        """Mescla a lista do servidor; só redesenha as linhas que mudaram."""
+        for novo in todos:
+            ident = str(novo.get("id_cobranca", ""))
+            atual = self.items.get(ident)
+            if atual is None:
+                self._row(novo); continue
+            mudou = {k: v for k, v in novo.items() if atual.get(k) != v}
+            # O erro visto aqui explica mais que o status do servidor; vale até concluir.
+            if atual.get("status") in COM_ERRO and novo.get("status") not in FEITOS: mudou.pop("status", None)
+            if mudou: self._row(dict(mudou, id_cobranca=novo.get("id_cobranca")))
+        self._contar()
+
+    def _contar(self):
+        """Contadores em tempo real, calculados da lista a cada boleto."""
+        feitos = erros = sem_link = 0
+        for item in self.items.values():
+            if item.get("status") in FEITOS: feitos += 1
+            elif not url_permitida((item.get("download_url") or "").strip()): sem_link += 1
+            elif item.get("status") in COM_ERRO: erros += 1
+        total = len(self.items); faltam = total - feitos - sem_link - erros
+        for nome, valor in (("total", total), ("feitos", feitos), ("faltam", faltam), ("sem_link", sem_link), ("erros", erros)):
+            self.auto_cont[nome].set(str(valor))
+        self.auto_barra.configure(maximum=max(1, total), value=feitos)
+        if not total:
+            self.resumo.set("Nenhum lote carregado"); return
+        self.resumo.set("Boletos: %d  |  Já no sistema: %d  |  Falta baixar: %d  |  Sem link: %d  |  Com erro: %d%s" % (
+            total, feitos, faltam, sem_link, erros, "  —  Tudo certo, nada precisa ser feito." if feitos == total else ""))
+
+    def _botoes_lote(self):
+        """A aba Em lote só processa à mão com a sincronização automática desligada."""
+        livre = not self.em_lote and not self.auto_stop and not self.auto_ligado.get()
+        self.carregar.configure(state="normal" if livre else "disabled")
+        self.processar.configure(state="normal" if livre and self.jobs else "disabled")
+        self.parar.configure(state="normal" if self.em_lote else "disabled")
+        if not self.em_lote:
+            self.status.set("Parado" if livre else "Sincronização automática ligada: não precisa clicar em nada. "
+                            "Para processar à mão, desligue-a na aba Automático.")
 
     def _build_lote(self, aba):
         """Aba "Em lote": baixa os boletos do ticket e devolve cada PDF ao servidor."""
@@ -301,6 +565,9 @@ class App:
         return ""
 
     def importar_urls_logs(self):
+        if self.auto_ligado.get():
+            messagebox.showwarning("Logs XML", "Desligue a sincronização na aba Automático e carregue o lote na aba Em lote antes de importar.")
+            return
         pasta = self.logs_dir.get().strip()
         if not pasta or not os.path.isdir(pasta):
             messagebox.showwarning("Logs XML", "Selecione a pasta que contém os arquivos *-caixa-response.xml.")
@@ -363,22 +630,17 @@ class App:
         return server, ticket
 
     def _set_running(self, running):
-        self.carregar.configure(state="disabled" if running else "normal")
-        self.processar.configure(state="disabled" if running or not self.jobs else "normal")
-        self.parar.configure(state="normal" if running else "disabled")
-        self.status.set("Processando" if running else "Parado")
+        self.em_lote = running
+        if running: self.status.set("Processando")
+        self._botoes_lote()
 
     def carregar_lote(self):
         try: self.server, self.token = self._parse_admin()
         except ValueError as e: messagebox.showwarning("URL invalida", str(e)); return
-        host = urlparse(self.server).hostname
-        if not messagebox.askyesno(
-            "Confirmar servidor",
-            "Os PDFs serao enviados para:\n\n%s\n\nEste e o endereco do sistema da sua empresa?" % host,
-        ):
+        if not self._confirmar_servidor(self.server):
             self.server, self.token = None, None
             return
-        self.jobs = []; self.processar.configure(state="disabled")
+        self._limpar_lote(); self.processar.configure(state="disabled")
         threading.Thread(target=self._load, daemon=True).start()
 
     def _load(self):
@@ -386,10 +648,7 @@ class App:
         if status != 200 or payload.get("status") != "ok":
             self.events.put(("log", "Falha ao carregar: HTTP %s %s" % (status, payload))); return
         todos = payload.get("cobrancas", [])
-        self.items = {str(item.get("id_cobranca", "")): dict(item) for item in todos}
-        self.jobs = [x for x in todos if x.get("status") not in ("concluido", "s3_pendente")]
-        self.events.put(("loaded", (len(todos), len(self.jobs))))
-        for item in todos: self.events.put(("row", item))
+        self.events.put(("loaded", todos))
 
     def processar_lote(self):
         if not self.items:
@@ -496,7 +755,7 @@ class App:
         ok = erro = 0
         for item in jobs:
             if self.stop_event.is_set(): break
-            ident = int(item.get("id_cobranca", 0)); url = item.get("download_url", ""); caminho = ""
+            ident = int(item.get("id_cobranca", 0)); url = item.get("download_url", "")
             if not url_permitida(url):
                 self.events.put(("row", {
                     "id_cobranca": ident,
@@ -506,22 +765,13 @@ class App:
                 self.events.put(("log", "Cobrança %s mantida pendente: URL Caixa ausente." % ident))
                 continue
             try:
-                status, job = claim_url(self.server, ident, url, self.token)
-                if status != 200 or job.get("status") not in ("job", "concluido"): raise RuntimeError("claim HTTP %s: %s" % (status, job))
-                if job.get("status") == "concluido":
-                    ok += 1; self.events.put(("row", {"id_cobranca": ident, "download_url": url, "status": "concluido", "mensagem": "Ja confirmado no servidor"})); continue
-                pdf = baixar_pdf(job["download_url"])
-                nome = "boleto-%s-%s.pdf" % (job.get("nosso_numero") or ident, ident)
-                caminho = os.path.join(destino, nome)
-                with open(caminho, "wb") as f: f.write(pdf)
-                status, response = upload_pdf(self.server, self.token, job["claim"], ident, pdf)
-                if status not in (200, 201) or response.get("status") not in ("concluido", "s3_pendente"): raise RuntimeError("upload HTTP %s: %s" % (status, response))
-                ok += 1; self.events.put(("row", {"id_cobranca": ident, "download_url": job.get("download_url", url), "status": response.get("status"), "arquivo": caminho, "mensagem": "PDF salvo e enviado"}))
+                linha = self._baixar_e_enviar(self.server, self.token, destino, item)
+                ok += 1; self.events.put(("row", linha))
             except PermissionError as e:
                 erro += 1; self.events.put(("row", {"id_cobranca": ident, "status": "pausada", "mensagem": str(e)}))
                 self.events.put(("log", "Cobrança %s: %s" % (ident, e))); break
             except Exception as e:
-                erro += 1; self.events.put(("row", {"id_cobranca": ident, "status": "erro", "arquivo": caminho, "mensagem": explicar_erro(e)}))
+                erro += 1; self.events.put(("row", {"id_cobranca": ident, "status": "erro", "mensagem": explicar_erro(e)}))
                 self.events.put(("log", "Cobrança %s: %s" % (ident, explicar_erro(e))))
         self.events.put(("done", (ok, erro)))
 
@@ -531,13 +781,29 @@ class App:
                 kind, data = self.events.get_nowait()
                 if kind == "log": self._log(data)
                 elif kind == "loaded":
-                    total, pend = data
-                    self.processar.configure(state="normal" if pend else "disabled")
-                    self.resumo.set("Boletos: %s  |  Já no sistema: %s  |  Falta baixar: %s" % (total, total - pend, pend)
-                                    + ("" if pend else "  —  Tudo certo, nada precisa ser feito."))
+                    if self.auto_stop: continue  # o automático assumiu enquanto a lista carregava
+                    self.jobs = [x for x in data if x.get("status") not in FEITOS]
+                    total, pend = len(data), len(self.jobs)
+                    self._receber_lote(data)
+                    self._botoes_lote()
                     self._log("Lote carregado: %s boleto(s), %s já no sistema, %s para baixar." % (total, total - pend, pend)
                               + ("" if pend else " Nada precisa ser feito."))
-                elif kind == "row": self._row(data)
+                elif kind == "row": self._row(data); self._contar()
+                elif kind == "auto_status": self.auto_status.set(data)
+                elif kind == "auto_detalhe": self.auto_detalhe.set(data)
+                elif kind == "auto_lote": self._receber_lote(data)
+                elif kind == "auto_item":
+                    linha, nosso, erro = data
+                    self._row(linha); self._contar()
+                    self.tree_auto.insert("", 0, values=(time.strftime("%H:%M:%S"), linha["id_cobranca"], nosso, linha["mensagem"]),
+                                          tags=("erro",) if erro else ())
+                    self.tree_auto.delete(*self.tree_auto.get_children()[200:])
+                    self._log("Automático: boleto %s: %s" % (linha["id_cobranca"], linha["mensagem"]))
+                elif kind == "auto_fim":
+                    chave, motivo = data
+                    self.auto_stop = None; self.auto_chave = None; self.auto_detalhe.set("")
+                    if motivo: self.auto_recusada = chave; self.auto_status.set(motivo); self._log("Automático: " + motivo)
+                    self._botoes_lote()
                 elif kind == "ver_ok":
                     ident, caminho = data
                     self._row({"id_cobranca": ident, "arquivo": caminho, "mensagem": ""})
